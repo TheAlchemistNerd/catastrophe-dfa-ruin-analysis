@@ -16,28 +16,20 @@ The analysis leverages historical data to fit severity distributions, simulate a
 ## Repository Structure
 
 ### Core Scripts
-- `dynamic financial analysis - stochastic modelling.R`: The main script for DFA simulations and aggregate loss modeling.
-- `stochastic_probabilistic_models.R`: General probabilistic modeling and distribution fitting for catastrophe events.
+- `dynamic financial analysis - stochastic modelling.R`: Main script for DFA simulations and aggregate loss modeling.
+- `stochastic_probabilistic_models.R`: General probabilistic modeling and distribution fitting.
 - `fima_nfip_claims.R`: Analysis of FIMA National Flood Insurance Program (NFIP) claims data.
 - `storm_events.R`: Data cleaning and preprocessing for NOAA Storm Events database.
 
 ### Documentation & Reports
 - `DFA_and_Ruin_Analysis.Rmd`: RMarkdown source for the final analysis report.
-- `DFA_and_Ruin_Analysis.docx`: Compiled report detailing results and conclusions.
-- `MASTERS PROJECT.docx`: Full project documentation and thesis.
-- `Introduction and Analytical Framework.docx`: Detailed methodology and theoretical background.
+- `stochastic_probabilistic_models.Rmd`: RMarkdown source for probabilistic model exploration.
 
-### Data
-- `events-SWCR-1980-2024.csv`: Historical event data.
-- `fima_nfip_claims_2000_2025.csv`: NFIP insurance claims records.
-- `storm_events_2000_2025_all.csv`: Comprehensive storm event details.
-- `Data/`: Directory containing year-by-year filtered storm event data (2000–2025).
+### Configuration
+- `.gitignore`: Specifies files and directories to be ignored by Git.
 
-### Visualizations & Results
-- `Severity_Fit_*.png`: Distribution fitting visualizations for each hazard type.
-- `DFA_Aggregate_*.png`: Simulated aggregate loss distributions.
-- `results.txt`: Summary of numerical output from simulations.
-- `DFA_Complete_Analysis_Results.rds`: Serialized R object containing final model outputs.
+## Data and Results (Not Tracked)
+Large data files (`.csv`, `.gz`), binary model objects (`.rds`), Word documents (`.docx`), and generated plots (`.png`) are excluded from version control to maintain repository efficiency. These files must be present locally to run the analysis.
 
 ## Methodology
 

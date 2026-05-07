@@ -1,0 +1,819 @@
+--- 
+title: "Dynamic Financial Analysis and Ruin Theory: A Stochastic Model of U.S. Natural Catastrophe Risk (2000-2025)"
+author: "Michael Kipng'eno"
+date: "November 14, 2025"
+output:
+  word_document: default
+---
+
+```{r setup, include=FALSE}
+# This setup chunk configures the R Markdown environment.
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      fig.width = 10, fig.height = 6, dpi = 300)
+
+# Load essential libraries for the analysis. These packages provide the
+# core functionalities for data manipulation (dplyr, tidyr), date handling (lubridate),
+# statistical distribution fitting (fitdistrplus), actuarial functions (actuar),
+# plotting (ggplot2), and combining plots (cowplot).
+suppressPackageStartupMessages({
+  library(dplyr)
+  library(tidyr)
+  library(lubridate)
+  library(ggplot2)
+  library(fitdistrplus)
+  library(actuar)
+  library(scales)
+  library(purrr)
+  library(cowplot)
+  library(knitr)
+})
+```
+
+# 1. Executive Summary
+
+This report presents a comprehensive Dynamic Financial Analysis (DFA) and classical ruin theory assessment of the financial risks posed by major natural catastrophes in the United States. Focusing on tornadoes, hurricanes, and wildfires over the period from 2000 to 2025, the analysis leverages a multi-faceted data approach, integrating insurance claims, meteorological event data, and large-scale economic disaster costs. The core of the methodology rests on stochastic modeling, where catastrophe frequency is modeled using the Negative Binomial distribution to account for overdispersion, and severity is modeled using heavy-tailed distributions like the Lognormal and Pareto to capture the potential for extreme financial losses.
+
+The analysis extends beyond traditional single-year aggregate loss simulation by incorporating a multi-year perspective through a Monte Carlo simulation of the Cramér-Lundberg (CL) surplus process. This dual approach provides two distinct but complementary views of risk: a static, single-year Value-at-Risk (VaR) and a dynamic, long-term probability of ruin. The findings reveal starkly different risk profiles for each peril. Tornadoes represent a high-frequency, high-volume threat that, while manageable from a long-term solvency perspective when properly priced, drives mean annual losses high enough to guarantee ruin in a single year without sufficient premium income. Hurricanes, conversely, pose the most significant systemic threat, characterized by extreme tail risk where the 10-year probability of ruin is substantially higher than the single-year probability, highlighting the danger of successive catastrophic events. Wildfires exhibit a volatile risk profile with the potential for significant tail events. The report culminates in a profit-testing analysis to determine optimal, risk-adjusted premiums that balance profitability targets with solvency constraints, offering a robust framework for strategic capital allocation and reinsurance decision-making in an era of increasing climate volatility.
+
+# 2. Introduction and Analytical Framework
+
+The increasing severity of natural catastrophes challenges the insurance industry. This report moves beyond traditional analysis to employ a stochastic modeling framework, providing a probabilistic view of potential future losses. The primary objective is to conduct a Dynamic Financial Analysis (DFA), a forward-looking simulation approach that models an insurer's financial condition over time, considering the inherent uncertainty in both the frequency and severity of catastrophic events. By simulating thousands of potential outcomes, DFA allows for the estimation of the full distribution of aggregate losses, enabling the calculation of critical risk metrics such as Value-at-Risk (VaR). These metrics are indispensable for capital adequacy assessment and enterprise risk management.
+
+A key innovation is integrating the Cramér-Lundberg (CL) model to complement the single-year DFA. While DFA provides a snapshot of risk for one year, the CL model offers a dynamic, multi-year perspective on solvency. It models the insurer's surplus as a process incorporating the steady inflow of premiums and the stochastic outflow of claims. By simulating thousands of surplus paths over a 10-year horizon, the ultimate probability of ruin can be estimated. This long-term view is crucial as it captures the cumulative impact of losses over time, a risk a single-year analysis might understate. Juxtaposing the single-year and 10-year ruin probabilities provides a more holistic and robust assessment of insurer solvency.
+
+---
+
+# 3. Data Sources and Preprocessing Methodology
+
+This analysis is founded on three datasets: FIMA NFIP Claims (insured losses), NOAA Storm Events (meteorological details and damage estimates), and SWCR Disaster Costs (macro-level economic impact). The raw data required significant preprocessing to be harmonized for stochastic modeling. A key step was using a pure R function to convert textual damage estimates (e.g., "1.5M") from the NOAA database into numeric values, ensuring portability. Events were then categorized into three primary perils: Tornado, Hurricane (Typhoon), or Wildfire. This categorization allowed for the creation of peril-specific time series for both event frequency (events per year) and severity (financial loss per event). These processed time series form the empirical basis for fitting the probability distributions that drive the subsequent stochastic simulations.
+
+```{r data-processing-chunk, include=FALSE}
+# This chunk replicates the data loading and preprocessing steps from the script.
+# It is set to not be included in the final report to avoid redundancy, but it
+# ensures that all data objects are available for subsequent analysis chunks.
+
+# 2. DATA LOADING
+fima_nfip_claims <- read.csv("fima_nfip_claims_2000_2025.csv", stringsAsFactors = FALSE)
+storm_events     <- read.csv("storm_events_2000_2025_all.csv", stringsAsFactors = FALSE)
+events_SWCR      <- read.csv("events-SWCR-1980-2024.csv", skip = 2, stringsAsFactors = FALSE)
+
+# 3. DATA PREPROCESSING
+# 3.1 NFIP Claims
+fima_nfip_claims <- fima_nfip_claims %>%
+  mutate(
+    dateOfLoss = ymd_hms(dateOfLoss),
+    yearOfLoss = year(dateOfLoss),
+    totalPaid = rowSums(dplyr::select(., amountPaidOnBuildingClaim,
+                                      amountPaidOnContentsClaim,
+                                      amountPaidOnIncreasedCostOfComplianceClaim), na.rm = TRUE)
+  ) %>%
+  filter(yearOfLoss >= 2000 & yearOfLoss <= 2025) %>%
+  mutate(
+    disasterType = case_when(
+      grepl("Hurricane", floodEvent, ignore.case = TRUE) | causeOfDamage == 1 ~ "Hurricane",
+      causeOfDamage %in% c(0, 4) ~ "Tornado/Storm Flood",
+      grepl("Wildfire|Fire", floodEvent, ignore.case = TRUE) ~ "Wildfire",
+      TRUE ~ "Other"
+    )
+  )
+
+# 3.2 Storm Events – Damage Parser.
+parse_damage <- function(d) {
+  d <- as.character(d)
+  # Return 0 for NA, empty, or zero values
+  if (is.na(d) || d == "" || d == "0" || d == "0.00K") {
+    return(0)
+  }
+  # Remove dollar signs and commas
+  d <- gsub("[\\$,]", "", d)
+  # Extract numeric part and identify multiplier
+  num <- as.numeric(gsub("[KMBkmb]", "", d, ignore.case = TRUE))
+  multiplier <- 1
+  if (grepl("K", d, ignore.case = TRUE)) {
+    multiplier <- 1e3
+  } else if (grepl("M", d, ignore.case = TRUE)) {
+    multiplier <- 1e6
+  } else if (grepl("B", d, ignore.case = TRUE)) {
+    multiplier <- 1e9
+  }
+  return(num * multiplier)
+}
+
+# Apply the R parser to the damage column
+storm_events$damage_parsed <- sapply(storm_events$DAMAGE_PROPERTY, parse_damage, USE.NAMES = FALSE)
+
+# Filter for the relevant years and event types
+storm_events <- storm_events %>%
+  filter(YEAR >= 2000 & YEAR <= 2025)
+
+storm_relevant <- storm_events %>%
+  filter(EVENT_TYPE %in% c("Tornado", "Hurricane (Typhoon)", "Wildfire"))
+
+# 3.3 SWCR Disaster Costs
+events_SWCR <- events_SWCR %>%
+  mutate(
+    Begin.Date = ymd(Begin.Date),
+    End.Date = ymd(End.Date),
+    Year = year(Begin.Date),
+    disasterType = case_when(
+      grepl("Tornado", Name, ignore.case = TRUE) ~ "Tornado",
+      grepl("Hurricane|Flood|Storm", Name, ignore.case = TRUE) ~ "Hurricane",
+      grepl("Wildfire|Fire", Name, ignore.case = TRUE) ~ "Wildfire",
+      TRUE ~ "Other"
+    )
+  ) %>%
+  filter(Year >= 2000 & Year <= 2025)
+```
+
+# 4. Stochastic Modeling and Results
+
+The core of the analysis involves fitting probability distributions to the historical frequency and severity data for each peril and then using these distributions to simulate future losses.
+
+## 4.1 Frequency and Severity Distribution Fitting
+
+For each peril (Tornado, Hurricane, Wildfire), the annual frequency of events and the severity of each event were modelled.
+- **Frequency**: The number of events per year is count data. While the Poisson distribution is a common choice, natural catastrophe data is often "overdispersed," meaning the variance is greater than the mean. This can occur due to clustering of events (e.g., a single weather system spawning multiple tornadoes). The **Negative Binomial** distribution is a more flexible alternative that can handle overdispersion. Our analysis confirmed that the variance in event frequency for all perils was significantly higher than the mean, leading to the selection of the Negative Binomial distribution as the best fit based on AIC scores.
+- **Severity**: The financial loss per event is a continuous, non-negative variable that is highly right-skewed. A few catastrophic events cause extreme losses, while most events cause smaller losses. To capture this heavy tail, several distributions, including the Lognormal, Weibull, and Pareto, were tested. The best fit was selected based on the Akaike Information Criterion (AIC). For Hurricanes and Wildfires, the **Lognormal** distribution provided the best fit, while the heavy-tailed **Pareto** distribution was selected for Tornadoes, indicating a significant potential for extreme loss events even within this peril.
+
+The results of this fitting process are summarized in Table 1.
+
+```{r dfa-execution, include=FALSE}
+# This chunk runs the main DFA simulation loop from the script.
+# The results are stored in the dfa_results list object.
+disaster_types <- c("Tornado", "Hurricane (Typhoon)", "Wildfire")
+dfa_results <- list()
+
+for (dtype in disaster_types) {
+  freq_data <- storm_relevant %>%
+    filter(EVENT_TYPE == dtype) %>%
+    group_by(YEAR) %>%
+    summarise(eventFrequency = n()) %>%
+    pull(eventFrequency)
+
+  freq_fit <- fitdist(freq_data, "nbinom") # Using nbinom as per results
+  lambda <- freq_fit$estimate["mu"]
+
+  sev_data <- storm_relevant %>%
+    filter(EVENT_TYPE == dtype & damage_parsed > 0) %>%
+    pull(damage_parsed)
+
+  fit_lnorm <- try(fitdist(sev_data, "lnorm"), silent = TRUE)
+  fit_pareto <- try(fitdist(sev_data, "pareto", start = list(shape = 1, scale = min(sev_data))), silent = TRUE)
+
+  sev_fit_obj <- NULL
+  if (!inherits(fit_lnorm, "try-error") && !inherits(fit_pareto, "try-error")) {
+      if (fit_lnorm$aic < fit_pareto$aic) {
+          sev_fit_obj <- fit_lnorm
+      } else {
+          sev_fit_obj <- fit_pareto
+      }
+  } else if (!inherits(fit_lnorm, "try-error")) {
+      sev_fit_obj <- fit_lnorm
+  } else {
+      sev_fit_obj <- fit_pareto
+  }
+
+  params <- sev_fit_obj$estimate
+  dist_name <- sev_fit_obj$distname
+
+  reinsurance <- list(retention = 1e8, xs_limit = 5e7)
+
+  # Re-using the simulation function from the script
+  simulate_dfa_aggregate <- function(n_sim = 10000, lambda, severity_dist, severity_params,
+                                   reinsurance = NULL, deductible = 0, limit = Inf) {
+    replicate(n_sim, {
+      N <- rnbinom(1, size = freq_fit$estimate["size"], mu = lambda)
+      if (N == 0) return(0)
+      severity <- switch(severity_dist,
+                       lnorm = rlnorm(N, severity_params["meanlog"], severity_params["sdlog"]),
+                       weibull = rweibull(N, shape = severity_params["shape"], scale = severity_params["scale"]),
+                       pareto = rpareto(N, shape = severity_params["shape"], scale = severity_params["scale"]),
+                       stop("Unsupported severity distribution")
+      )
+      severity <- pmax(severity - deductible, 0)
+      severity <- pmin(severity, limit)
+      total_loss <- sum(severity)
+      if (!is.null(reinsurance)) {
+        retention <- reinsurance$retention
+        xs_limit <- reinsurance$xs_limit
+        reinsured <- pmax(total_loss - retention, 0)
+        reinsured <- pmin(reinsured, xs_limit)
+        total_loss <- total_loss - reinsured
+      }
+      total_loss
+    })
+  }
+
+  sim_losses <- simulate_dfa_aggregate(
+    n_sim = 10000, lambda = lambda, severity_dist = dist_name,
+    severity_params = params, reinsurance = reinsurance,
+    deductible = 1000, limit = 1e7
+  )
+
+  el <- mean(sim_losses)
+  c_rate <- el * 1.2
+  u0 <- 5e8
+  T_max <- 10
+  n_paths <- 1000
+
+  # Re-using the ruin simulation function
+  simulate_ruin_path <- function(u0, lambda, c_rate, severity_dist, severity_params, T_max = 10) {
+    t <- 0; u <- u0
+    while (t < T_max && u >= 0) {
+      wait_time <- rexp(1, lambda) # Approximation, CL uses Poisson process rate
+      t <- t + wait_time
+      if (t >= T_max) break
+      u <- u + c_rate * wait_time
+      claim <- switch(severity_dist,
+                      lnorm = rlnorm(1, severity_params["meanlog"], severity_params["sdlog"]),
+                      weibull = rweibull(1, shape = severity_params["shape"], scale = severity_params["scale"]),
+                      pareto = rpareto(1, shape = severity_params["shape"], scale = severity_params["scale"]),
+                      stop("Unsupported severity")
+      )
+      claim <- max(claim - 1000, 0)
+      claim <- min(claim, 1e7)
+      u <- u - claim
+    }
+    return(ifelse(u < 0, 1, 0))
+  }
+  estimate_ruin_prob_cl <- function(u0, n_paths = 1000, lambda, c_rate, severity_dist, severity_params, T_max = 10) {
+    mean(replicate(n_paths, simulate_ruin_path(u0, lambda, c_rate, severity_dist, severity_params, T_max)))
+  }
+
+  psi_cl <- estimate_ruin_prob_cl(u0, n_paths, lambda, c_rate, dist_name, params)
+
+  ruin_threshold <- 5e8
+  metrics <- tibble(
+    Mean = mean(sim_losses), SD = sd(sim_losses),
+    VaR_95 = quantile(sim_losses, 0.95), VaR_99 = quantile(sim_losses, 0.99),
+    Ruin_Prob_SingleYr = mean(sim_losses > ruin_threshold) * 100,
+    Ruin_Prob_CL = psi_cl * 100
+  )
+
+  dfa_results[[dtype]] <- list(
+    frequency = freq_fit, severity = sev_fit_obj,
+    simulation = sim_losses, metrics = metrics,
+    cl_ruin_params = list(u0 = u0, c_rate = c_rate, psi_cl = psi_cl)
+  )
+}
+```
+
+| Disaster Type       | Frequency Model   | Frequency Parameters | Severity Model | Severity Parameters               |
+|:--------------------|:------------------|:---------------------|:---------------|:----------------------------------|
+| Tornado             | Negative Binomial | μ = 1410.52          | Pareto         | shape = 0.6452, scale = 26808.61  |
+| Hurricane (Typhoon) | Negative Binomial | μ = 60.59            | Lognormal      | meanlog = 15.0152, sdlog = 3.2533 |
+| Wildfire            | Negative Binomial | μ = 330.67           | Lognormal      | meanlog = 11.8292, sdlog = 2.8408 |
+
+**Table 1: Fitted Frequency and Severity Distributions for Each Peril**
+
+## 4.2 Single-Year vs. Multi-Year Ruin Analysis
+
+With the distributions fitted, two types of simulations were conducted to assess solvency risk:
+1.  **Single-Year Aggregate Loss Simulation**: 10,000 potential outcomes for the total annual loss for each peril Were simulated , incorporating a reinsurance structure of $50M excess of $100M. From this distribution, the mean loss, standard deviation, and the 95% and 99% Value-at-Risk (VaR) wee calculated. A **single-year ruin probability**: the chance that aggregate losses in one year exceed a capital buffer of $500 million was also calculated.
+2.  **Multi-Year Cramér-Lundberg Ruin Simulation**: 1,000 potential paths for the insurer's surplus over a 10-year period are simulated. This model includes an annual premium income, calculated as 120% of the expected annual loss (a 20% loading factor). The  **10-year ruin probability**: the percentage of simulated paths where the surplus dropped below zero at any point during the decade; is then calculated.
+
+The juxtaposition of these two ruin probabilities provides critical insights. The results are summarized in Table 2 and discussed in detail below.
+
+| Disaster Type       | Mean Aggregate Loss ($M) | 95% VaR ($M) | Single-Year Ruin Prob. (%) | 10-Year CL Ruin Prob. (%) |
+|:--------------------|:-------------------------|:-------------|:---------------------------|:--------------------------|
+| Tornado             | 713.83                   | 825.69       | 99.99                      | 0.0                       |
+| Hurricane (Typhoon) | 243.18                   | 327.46       | 0.01                       | 0.3                       |
+| Wildfire            | 400.23                   | 494.85       | 4.12                       | 0.0                       |
+
+**Table 2: Summary of DFA and Cramér-Lundberg Ruin Analysis Results**
+
+### 4.2.1 Tornado Risk Profile: The Certainty of Ruin and the Power of Premiums
+
+The analysis for tornadoes reveals a fascinating result. The mean aggregate loss after reinsurance is a staggering **$713.83 million**, a figure that dramatically exceeds the hypothetical capital buffer of $500 million. As a direct consequence, the single-year ruin probability is **99.99%**. This indicates that, based on the pure loss profile alone, the business is virtually guaranteed to fail within a single year. The sheer volume of expected losses, driven by the high frequency of tornado events (mean of 1,410.52 per year), simply overwhelms the available capital. The choice of a Pareto distribution for severity further darkens this picture, as its heavy tail implies a significant potential for extreme loss events.
+
+However, this grim picture is completely inverted when viewed through the dynamic lens of the 10-year Cramér-Lundberg model, where the ruin probability plummets to **0%**. This reversal highlights the critical role of premium income. In the CL model, the insurer collects revenue. With an annual premium of approximately $857 million (120% of the expected loss), the company generates a positive cash flow sufficient to cover expected claims and build a surplus. This result powerfully illustrates that a business line can be rendered viable and secure through adequate, risk-based pricing, a principle known as the "positive safety loading."
+
+#### Tornado Severity Diagnostics
+
+The analysis selected the **Pareto distribution** as the best fit for tornado loss data, with estimated parameters of **shape = 0.6452** and **scale = 26,808.61**. The diagnostic plots in Figure 1 provide a visual assessment of this fit. The density plot shows the Pareto curve correctly models the data's fundamental characteristic: a high frequency of small losses and a rapidly decreasing frequency of larger ones. The Quantile-Quantile (Q-Q) plot on the right offers a more precise diagnostic, showing the Pareto distribution tracks the empirical data reasonably well. The deviation in the upper tail suggests the empirical data contains even more extreme losses than the fitted model predicts. A Pareto shape parameter less than 1 implies a distribution with an infinite theoretical mean, a strong mathematical indicator of extreme risk.
+
+```{r figure-tornado-severity, fig.cap="Figure 1: Severity Density and Q-Q Plots for Tornado Losses"}
+knitr::include_graphics("Severity_Fit_Tornado.png")
+```
+
+```{r plot-tornado}
+p_agg_tornado <- ggplot(data.frame(Loss = dfa_results$Tornado$simulation / 1e6), aes(x = Loss)) +
+  geom_histogram(bins = 60, fill = "steelblue", alpha = 0.8, color = "black") +
+  geom_vline(xintercept = 825.69, color = "red", linetype = "dashed", size = 1.2) +
+  annotate("text", x = 825.69, y = Inf, label = "95% VaR", vjust = 2, hjust = -0.1, color = "red") +
+  geom_vline(xintercept = 500, color = "darkorange", linetype = "solid", size = 1.2) +
+  annotate("text", x = 500, y = Inf, label = "Capital ($500M)", vjust = 4, hjust = -0.1, color = "darkorange") +
+  labs(title = "Figure 2: Aggregate Loss Distribution for Tornadoes",
+       subtitle = "10,000 Simulations | Reinsurance: $50M xs $100M",
+       x = "Aggregate Loss ($M)", y = "Frequency") +
+  theme_minimal(base_size = 12) + scale_x_continuous(labels = comma)
+
+print(p_agg_tornado)
+```
+
+### 4.2.2 Hurricane Risk Profile: The Accumulating Threat of the Tail
+
+Hurricanes present the opposite risk profile: low-frequency, high-severity events. The mean aggregate loss of **$243.18 million** is well within the $500 million capital buffer. Consequently, the single-year ruin probability is a mere **0.01%**. This suggests that in any given "average" year, it is highly unlikely that a hurricane event will exhaust the firm's capital. An insurer looking only at this single-period metric might conclude that their capital position is adequate.
+
+This conclusion, however, would be dangerously short-sighted. The 10-year Cramér-Lundberg ruin probability rises to **0.3%**, a **30-fold increase** over the single-year probability. This reveals the true nature of hurricane risk: the danger is not from an "average" year, but from a catastrophic outlier event over a longer time horizon. The Lognormal distribution fitted to hurricane severity has a very high standard deviation (**sdlog = 3.2533**), characteristic of a heavy tail. The CL model captures the risk that such an event can erase years of surplus and lead to ruin. This finding underscores that for heavy-tailed risks, a multi-year perspective is essential, as relying solely on single-year VaR can lead to a gross underestimation of long-term risk.
+
+#### Hurricane Severity Diagnostics
+
+For hurricanes, the model fitting process selected the **Lognormal distribution** as the most appropriate, with parameters **meanlog = 15.0152** and **sdlog = 3.2533**. The diagnostic plots in Figure 3 confirm the model's appropriateness. The Q-Q plot on the right compares the quantiles of the actual loss data against the theoretical quantiles of the fitted Lognormal model. The points follow the line very closely for the vast majority of the distribution, indicating an excellent fit. However, at the extreme upper tail, the sample quantiles deviate significantly, lying far above the theoretical line. This is a classic sign of extreme tail risk; it means that the largest historical hurricane losses were even larger than what a standard Lognormal distribution would predict. The exceptionally high `sdlog` parameter mathematically confirms this, pointing to a distribution with immense variance and a very heavy tail.
+
+```{r figure-hurricane-severity, fig.cap="Figure 3: Severity Density and Q-Q Plots for Hurricane Losses"}
+knitr::include_graphics("Severity_Fit_HurricaneTyphoon.png")
+```
+
+```{r plot-hurricane}
+p_agg_hurricane <- ggplot(data.frame(Loss = dfa_results$`Hurricane (Typhoon)`$simulation / 1e6), aes(x = Loss)) +
+  geom_histogram(bins = 60, fill = "darkred", alpha = 0.8, color = "black") +
+  geom_vline(xintercept = 327.46, color = "red", linetype = "dashed", size = 1.2) +
+  annotate("text", x = 327.46, y = Inf, label = "95% VaR", vjust = 2, hjust = -0.1, color = "red") +
+  geom_vline(xintercept = 500, color = "darkorange", linetype = "solid", size = 1.2) +
+  annotate("text", x = 500, y = Inf, label = "Capital ($500M)", vjust = 2, hjust = 1.1, color = "darkorange") +
+  labs(title = "Figure 4: Aggregate Loss Distribution for Hurricanes",
+       subtitle = "10,000 Simulations | Reinsurance: $50M xs $100M",
+       x = "Aggregate Loss ($M)", y = "Frequency") +
+  theme_minimal(base_size = 12) + scale_x_continuous(labels = comma)
+
+print(p_agg_hurricane)
+```
+
+### 4.2.3 Wildfire Risk Profile: A Volatile and Deceptive Intermediate
+
+Wildfires present a risk profile between the two extremes. The mean aggregate loss of **$400.23 million** is substantial and approaches the $500 million capital limit, resulting in a single-year ruin probability of **4.12%**. This is a non-trivial risk; a 1-in-25 chance of ruin in any given year is a level of risk that would be unacceptable to most regulators and rating agencies. As seen in Figure 5, a significant portion of the aggregate loss distribution lies beyond the capital line, indicating that a moderately bad wildfire year could pose a genuine threat to solvency.
+
+However, much like the tornado scenario, the inclusion of premium income in the Cramér-Lundberg model mitigates this risk, driving the 10-year ruin probability down to **0%**. The annual premium, calculated at 120% of the expected loss (approximately $480 million), is sufficient to cover average claims and build surplus over time. This indicates that while wildfire risk is volatile annually, it appears manageable from a long-term perspective. The 95% VaR of **$494.85 million**, however, serves as a warning. The proximity of the tail risk to the capital level means there is little room for error, and the true tail risk could be even greater than modeled here.
+
+#### Wildfire Severity Diagnostics
+
+Similar to hurricanes, the **Lognormal distribution** was selected to model wildfire severity, with fitted parameters of **meanlog = 11.8292** and **sdlog = 2.8408**. These parameters describe a risk profile that is less extreme than hurricanes but still possesses a significant tail. The diagnostic plots in Figure 5 provide visual support for this model choice. The Q-Q plot is particularly revealing. For the majority of the data, the empirical quantiles track the theoretical Lognormal quantiles very closely. However, consistent with the other perils, the plot shows a significant deviation in the extreme upper tail. The highest-loss events in the historical data are far larger than what the fitted Lognormal model would predict. This "fat tail" phenomenon is a critical finding, suggesting that standard distributions may still underestimate the ultimate potential for catastrophic losses from "mega-fires."
+
+```{r figure-wildfire-severity, fig.cap="Figure 5: Severity Density and Q-Q Plots for Wildfire Losses"}
+knitr::include_graphics("Severity_Fit_Wildfire.png")
+```
+
+```{r plot-wildfire}
+p_agg_wildfire <- ggplot(data.frame(Loss = dfa_results$Wildfire$simulation / 1e6), aes(x = Loss)) +
+  geom_histogram(bins = 60, fill = "darkorange", alpha = 0.8, color = "black") +
+  geom_vline(xintercept = 494.85, color = "red", linetype = "dashed", size = 1.2) +
+  annotate("text", x = 494.85, y = Inf, label = "95% VaR", vjust = 2, hjust = -0.1, color = "red") +
+  geom_vline(xintercept = 500, color = "blue", linetype = "solid", size = 1.2) +
+  annotate("text", x = 500, y = Inf, label = "Capital ($500M)", vjust = 2, hjust = 1.1, color = "blue") +
+  labs(title = "Figure 6: Aggregate Loss Distribution for Wildfires",
+       subtitle = "10,000 Simulations | Reinsurance: $50M xs $100M",
+       x = "Aggregate Loss ($M)", y = "Frequency") +
+  theme_minimal(base_size = 12) + scale_x_continuous(labels = comma)
+
+print(p_agg_wildfire)
+```
+
+# 5. Profit Testing and Optimal Premium Setting
+
+While the Cramér-Lundberg model used a simple premium loading factor, a more practical approach is to conduct a **profit test**. This analysis seeks to determine the optimal premium by balancing two objectives: achieving a target Return on Equity (ROE) of 12% while keeping the probability of financial ruin below a predefined risk tolerance of 0.5%. A search algorithm iterated through potential premiums for each peril, running loss simulations to calculate the resulting ROE and ruin probability. The algorithm then selected the premium that best satisfied the dual constraints. The results, shown in Table 3, provide a clear, data-driven basis for pricing each catastrophe risk.
+
+The profit-testing results align with the risk profiles identified earlier. For Tornadoes, an optimal annual premium of **$1,043.07 million** is required. For Hurricanes, the optimal premium is **$480.40 million**, and Wildfires require a premium of **$702.44 million**. In all cases, the algorithm identifies a premium that eliminates the risk of ruin while vastly exceeding the target ROE. The exceptionally high ROEs across all perils underscore a fundamental principle of finance: high risk necessitates high potential return.
+
+| Disaster Type       | Optimal Premium ($M) | Expected Profit ($M) | Expected ROE (%) | Ruin Probability (%) |
+|:--------------------|:-----------------------|:-----------------------|:-------------------|:---------------------|
+| Tornado             | 1,043.07               | 329.24                 | 65.85              | 0.0                  |
+| Hurricane (Typhoon) | 480.40                 | 237.22                 | 47.44              | 0.0                  |
+| Wildfire            | 702.44                 | 302.21                 | 60.44              | 0.0                  |
+
+**Table 3: Profit-Tested Premium and Profitability Summary**
+
+
+# 6. Conclusion and Strategic Recommendations
+
+This integrated analysis, combining DFA with ruin theory, provides a nuanced understanding of catastrophe risk. The key conclusion is that different perils possess different risk structures and require tailored strategic approaches to capital management, pricing, and reinsurance.
+
+-   **For high-frequency risks like Tornadoes**, solvency is primarily a function of **correct pricing**. The primary risk is not a single catastrophic year, but rather that chronically underpriced premiums will lead to a predictable erosion of capital. The strategic focus must be on actuarial discipline to ensure the premium rate is sufficient to cover the high volume of expected claims and generate a positive cash flow.
+
+-   **For low-frequency, high-severity risks like Hurricanes**, solvency is a function of **capital adequacy and tail-risk mitigation**. The primary threat is a catastrophic "black swan" event. While pricing is important, the main strategic focus must be on maintaining a massive capital buffer and using reinsurance to protect the balance sheet against extreme tail events. The multi-year analysis demonstrates that this danger accumulates over time.
+
+Based on these conclusions, the following recommendations are proposed:
+1.  **Adopt a Peril-Specific Capital and Reinsurance Strategy**: Allocate more capital to backstop the extreme tail risk of the hurricane portfolio. The reinsurance strategy must reflect this, likely with a higher attachment point and a larger layer of protection.
+2.  **Integrate Multi-Year Solvency Models into ERM**: Formally integrate multi-year ruin models into the standard Enterprise Risk Management framework. Relying solely on single-year metrics can create a false sense of security.
+3.  **Implement a Dynamic, Data-Driven Pricing Framework**: The profit-testing framework should be used dynamically. As new data becomes available, premiums must be re-evaluated and adjusted to cover the evolving risk profile.
+4.  **Invest in Data Enrichment and Model Refinement**: The accuracy of any stochastic model depends on the quality of the input data. A strategic priority should be to invest in enriching internal data with external sources to refine the frequency and severity distributions, especially for wildfires where historical data may no longer be a reliable guide.
+
+By embracing this sophisticated approach, insurers can develop a forward-looking, probabilistic strategy that is more adaptive, profitable, and resilient to the challenges of a changing climate.
+
+---
+
+# Appendix: Full R Code for Analysis
+
+```{r full-code, echo=TRUE, eval=FALSE}
+# ------------------------------- 
+# 1. SETUP & LIBRARIES
+# -------------------------------
+suppressPackageStartupMessages({
+  library(dplyr)
+  library(tidyr)
+  library(lubridate)
+  library(ggplot2)
+  library(fitdistrplus)
+  library(actuar)
+  library(Rcpp)
+  library(scales)
+  library(purrr)
+  library(cowplot)  # For plot_grid
+})
+set.seed(123)
+
+# ------------------------------- 
+# 2. DATA LOADING
+# -------------------------------
+fima_nfip_claims <- read.csv("fima_nfip_claims_2000_2025.csv", stringsAsFactors = FALSE)
+storm_events     <- read.csv("storm_events_2000_2025_all.csv", stringsAsFactors = FALSE)
+events_SWCR      <- read.csv("events-SWCR-1980-2024.csv", skip = 2, stringsAsFactors = FALSE)
+
+# ------------------------------- 
+# 3. DATA PREPROCESSING
+# -------------------------------
+# 3.1 NFIP Claims
+fima_nfip_claims <- fima_nfip_claims %>%
+  mutate(
+    dateOfLoss = ymd_hms(dateOfLoss),
+    yearOfLoss = year(dateOfLoss),
+    totalPaid = rowSums(dplyr::select(., amountPaidOnBuildingClaim,
+                                      amountPaidOnContentsClaim,
+                                      amountPaidOnIncreasedCostOfComplianceClaim), na.rm = TRUE)
+  ) %>%
+  filter(yearOfLoss >= 2000 & yearOfLoss <= 2025) %>%
+  mutate(
+    disasterType = case_when(
+      grepl("Hurricane", floodEvent, ignore.case = TRUE) | causeOfDamage == 1 ~ "Hurricane",
+      causeOfDamage %in% c(0, 4) ~ "Tornado/Storm Flood",
+      grepl("Wildfire|Fire", floodEvent, ignore.case = TRUE) ~ "Wildfire",
+      TRUE ~ "Other"
+    )
+  )
+
+# 3.2 Storm Events – Damage Parser (C++)
+Rcpp::cppFunction(
+'NumericVector parse_damage_cpp(CharacterVector x) {
+  int n = x.size();
+  NumericVector out(n);
+  std::string s;
+  for (int i = 0; i < n; ++i) {
+    s = as<std::string>(x[i]);
+    if (s.empty() || s == "0" || s == "0.00K") { out[i] = 0; continue; }
+    s.erase(std::remove(s.begin(), s.end(), \",\"), s.end());
+    s.erase(std::remove(s.begin(), s.end(), \'$"), s.end());
+    double mult = 1.0;
+    size_t kpos = s.find("K"); if (kpos != std::string::npos) { mult = 1e3; s.erase(kpos, 1); }
+    size_t mpos = s.find("M"); if (mpos != std::string::npos) { mult = 1e6; s.erase(mpos, 1); }
+    size_t bpos = s.find("B"); if (bpos != std::string::npos) { mult = 1e9; s.erase(bpos, 1); }
+    std::transform(s.begin(), s.end(), s.begin(), ::toupper);
+    try { out[i] = std::stod(s) * mult; } 
+    catch (...) { out[i] = NA_REAL; }
+  }
+  return out;
+}')
+
+storm_events <- storm_events %>%
+  mutate(damage_parsed = parse_damage_cpp(DAMAGE_PROPERTY)) %>%
+  filter(YEAR >= 2000 & YEAR <= 2025)
+
+storm_relevant <- storm_events %>%
+  filter(EVENT_TYPE %in% c("Tornado", "Hurricane (Typhoon)", "Wildfire"))
+
+# 3.3 SWCR Disaster Costs
+events_SWCR <- events_SWCR %>%
+  mutate(
+    Begin.Date = ymd(Begin.Date),
+    End.Date = ymd(End.Date),
+    Year = year(Begin.Date),
+    disasterType = case_when(
+      grepl("Tornado", Name, ignore.case = TRUE) ~ "Tornado",
+      grepl("Hurricane|Flood|Storm", Name, ignore.case = TRUE) ~ "Hurricane",
+      grepl("Wildfire|Fire", Name, ignore.case = TRUE) ~ "Wildfire",
+      TRUE ~ "Other"
+    )
+  ) %>%
+  filter(Year >= 2000 & Year <= 2025)
+
+# ------------------------------- 
+# 4. DESCRIPTIVE STATISTICS
+# -------------------------------
+annual_claims <- fima_nfip_claims %>%
+  group_by(yearOfLoss, disasterType) %>%
+  summarise(
+    claimFrequency = n(),
+    totalClaimCost = sum(totalPaid, na.rm = TRUE),
+    avgClaimSeverity = mean(totalPaid[totalPaid > 0], na.rm = TRUE),
+    .groups = "drop"
+  )
+
+annual_events <- storm_relevant %>%
+  group_by(YEAR, EVENT_TYPE) %>%
+  summarise(
+    eventFrequency = n(),
+    totalDamage = sum(damage_parsed, na.rm = TRUE),
+    avgEventSeverity = mean(damage_parsed[damage_parsed > 0], na.rm = TRUE),
+    .groups = "drop"
+  )
+
+annual_geo_impact <- storm_relevant %>%
+  group_by(YEAR, EVENT_TYPE) %>%
+  summarise(
+    totalSpanMiles = sum(TOR_LENGTH, na.rm = TRUE),
+    totalWidthYards = sum(TOR_WIDTH, na.rm = TRUE),
+    approxAreaSqMiles = sum(TOR_LENGTH * (TOR_WIDTH / 1760), na.rm = TRUE),
+    .groups = "drop"
+  )
+
+annual_swcr <- events_SWCR %>%
+  group_by(Year, disasterType) %>%
+  summarise(
+    totalAdjustedCost = sum(CPI.Adjusted.Cost, na.rm = TRUE),
+    totalDeaths = sum(Deaths, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# ------------------------------- 
+# 5. STOCHASTIC MODELING: FITTING DISTRIBUTIONS
+# -------------------------------
+fit_distribution <- function(data, type = "frequency") {
+  data <- data[!is.na(data) & data > 0]
+  if (length(data) < 5) return(NULL)
+  
+  fits <- list()
+  
+  if (type == "frequency") {
+    fit_pois <- try(fitdist(data, "pois"), silent = TRUE)
+    if (!inherits(fit_pois, "try-error")) fits$pois <- fit_pois
+    
+    if (var(data) > mean(data) * 1.1) {
+      fit_nbinom <- try(fitdist(data, "nbinom"), silent = TRUE)
+      if (!inherits(fit_nbinom, "try-error")) fits$nbinom <- fit_nbinom
+    }
+  }
+  
+  if (type == "severity") {
+    fit_lnorm <- try(fitdist(data, "lnorm"), silent = TRUE)
+    if (!inherits(fit_lnorm, "try-error")) fits$lnorm <- fit_lnorm
+    
+    fit_weibull <- try(fitdist(data, "weibull"), silent = TRUE)
+    if (!inherits(fit_weibull, "try-error")) fits$weibull <- fit_weibull
+    
+    if (requireNamespace("actuar", quietly = TRUE)) {
+      fit_pareto <- try(fitdist(data, "pareto", start = list(shape = 1, scale = min(data))), silent = TRUE)
+      if (!inherits(fit_pareto, "try-error")) fits$pareto <- fit_pareto
+    }
+  }
+  
+  if (length(fits) == 0) return(NULL)
+  
+  aic_vals <- sapply(fits, function(x) x$aic)
+  best_fit <- fits[[which.min(aic_vals)]]
+  list(dist = names(which.min(aic_vals)), fit = best_fit, aic = min(aic_vals))
+}
+
+# ------------------------------- 
+# 6. SINGLE-YEAR AGGREGATE LOSS SIM (Original DFA)
+# -------------------------------
+simulate_dfa_aggregate <- function(n_sim = 10000, lambda, severity_dist, severity_params,
+                                   reinsurance = NULL, deductible = 0, limit = Inf) {
+  replicate(n_sim, {
+    N <- if (severity_dist %in% c("pois", "nbinom")) {
+      if (severity_dist == "pois") rpois(1, lambda)
+      else rnbinom(1, size = severity_params["size"], mu = severity_params["mu"])
+    } else rpois(1, lambda)
+    
+    if (N == 0) return(0)
+    
+    severity <- switch(severity_dist,
+                       lnorm = rlnorm(N, severity_params["meanlog"], severity_params["sdlog"]),
+                       weibull = rweibull(N, shape = severity_params["shape"], scale = severity_params["scale"]),
+                       pareto = rpareto(N, shape = severity_params["shape"], scale = severity_params["scale"]),
+                       stop("Unsupported severity distribution")
+    )
+    
+    severity <- pmax(severity - deductible, 0)
+    severity <- pmin(severity, limit)
+    
+    total_loss <- sum(severity)
+    
+    if (!is.null(reinsurance)) {
+      retention <- reinsurance$retention
+      xs_limit <- reinsurance$xs_limit
+      reinsured <- pmax(total_loss - retention, 0)
+      reinsured <- pmin(reinsured, xs_limit)
+      total_loss <- total_loss - reinsured
+    }
+    
+    total_loss
+  })
+}
+
+# ------------------------------- 
+# NEW: CRAMÉR-LUNDBERG MC RUIN SIMULATION (Multi-Year Paths)
+# -------------------------------
+# Single path function (from theory)
+simulate_ruin_path <- function(u0, lambda, c_rate, severity_dist, severity_params, T_max = 10) {
+  t <- 0
+  u <- u0
+  while (t < T_max && u >= 0) {
+    # Inter-claim time (Exp(lambda))
+    wait_time <- rexp(1, lambda)
+    t <- t + wait_time
+    if (t >= T_max) break
+    
+    # Premium accrual
+    u <- u + c_rate * wait_time
+    
+    # Claim (using fitted severity dist)
+    claim <- switch(severity_dist,
+                    lnorm = rlnorm(1, severity_params["meanlog"], severity_params["sdlog"]),
+                    weibull = rweibull(1, shape = severity_params["shape"], scale = severity_params["scale"]),
+                    pareto = rpareto(1, shape = severity_params["shape"], scale = severity_params["scale"]),
+                    stop("Unsupported severity")
+    )
+    
+    # Apply deductible/limit (per claim, as in DFA)
+    claim <- max(claim - 1000, 0)  # deductible
+    claim <- min(claim, 1e7)       # limit
+    
+    u <- u - claim
+  }
+  return(ifelse(u < 0, 1, 0))  # 1 if ruined
+}
+
+# Estimate psi(u) via MC paths
+estimate_ruin_prob_cl <- function(u0, n_paths = 1000, lambda, c_rate, severity_dist, severity_params, T_max = 10) {
+  ruined <- replicate(n_paths, simulate_ruin_path(u0, lambda, c_rate, severity_dist, severity_params, T_max))
+  mean(ruined)
+}
+
+# ------------------------------- 
+# 7. DFA MODEL EXECUTION WITH CL RUIN
+# -------------------------------
+disaster_types <- c("Tornado", "Hurricane (Typhoon)", "Wildfire")
+dfa_results <- list()
+
+for (dtype in disaster_types) {
+  cat("\n", rep("=", 70), "\n")
+  cat("DFA MODELING:", dtype, "\n")
+  cat(rep("=", 70), "\n")
+  
+  # Frequency
+  freq_data <- annual_events %>%
+    filter(EVENT_TYPE == dtype) %>%
+    pull(eventFrequency)
+  
+  freq_fit <- fit_distribution(freq_data, "frequency")
+  if (is.null(freq_fit)) { cat("Skipping: Insufficient frequency data\n"); next }
+  
+  lambda <- if (freq_fit$dist == "pois") freq_fit$fit$estimate["lambda"]
+  else freq_fit$fit$estimate["mu"]
+  
+  # Severity
+  sev_data <- storm_relevant %>%
+    filter(EVENT_TYPE == dtype & damage_parsed > 0) %>%
+    pull(damage_parsed)
+  
+  sev_fit <- fit_distribution(sev_data, "severity")
+  if (is.null(sev_fit)) { cat("Skipping: Insufficient severity data\n"); next }
+  
+  params <- sev_fit$fit$estimate
+  dist_name <- sev_fit$dist
+  
+  # Reinsurance
+  reinsurance <- list(retention = 1e8, xs_limit = 5e7)
+  
+  # Single-year aggregate sim (original)
+  sim_losses <- simulate_dfa_aggregate(
+    n_sim = 10000,
+    lambda = lambda,
+    severity_dist = dist_name,
+    severity_params = params,
+    reinsurance = reinsurance,
+    deductible = 1000,
+    limit = 1e7
+  )
+  
+  # Premium c for CL sim (from mean loss * 1.2 loading)
+  el <- mean(sim_losses)
+  c_rate <- el * 1.2  # Annual premium rate
+  
+  # CL Ruin MC: psi(u=500M over 10 years, 1000 paths)
+  u0 <- 5e8  # Initial capital $500M
+  T_max <- 10  # Years
+  n_paths <- 1000
+  psi_cl <- estimate_ruin_prob_cl(u0, n_paths, lambda, c_rate, dist_name, params)
+  
+  # Metrics (original + CL ruin)
+  ruin_threshold <- 5e8
+  metrics <- tibble(
+    Mean = mean(sim_losses),
+    SD = sd(sim_losses),
+    VaR_95 = quantile(sim_losses, 0.95),
+    VaR_99 = quantile(sim_losses, 0.99),
+    Ruin_Prob_SingleYr = mean(sim_losses > ruin_threshold) * 100,  # Original
+    Ruin_Prob_CL = psi_cl * 100  # New: Multi-year CL MC
+  )
+  
+  dfa_results[[dtype]] <- list(
+    frequency = freq_fit,
+    severity = sev_fit,
+    simulation = sim_losses,
+    metrics = metrics,
+    reinsurance = reinsurance,
+    cl_ruin_params = list(u0 = u0, c_rate = c_rate, psi_cl = psi_cl)
+  )
+  
+  # Output
+  cat("Frequency: ", toupper(freq_fit$dist), " | λ =", round(lambda, 2), "\n")
+  cat("Severity: ", toupper(dist_name), " | Params:", 
+      paste(names(params), round(params, 4), collapse = ", "), "\n")
+  cat("Mean Aggregate Loss: $", round(metrics$Mean / 1e6, 2), "M\n")
+  cat("95% VaR: $", round(metrics$VaR_95 / 1e6, 2), "M\n")
+  cat("Ruin Prob (Single-Yr > $500M): ", round(metrics$Ruin_Prob_SingleYr, 3), "%\n")
+  cat("Ruin Prob (CL MC, 10-Yr ψ($500M)): ", round(metrics$Ruin_Prob_CL, 3), "%\n")
+  
+  # Plots
+  sev_plot_file <- paste0("Severity_Fit_", gsub(" \(|\)", "", dtype), ".png")
+  p_density <- denscomp(sev_fit$fit, plotstyle = "ggplot", 
+                        main = paste("Severity Density:", dtype),
+                        xlab = "Claim Size ($)", fill = "lightblue", col = "black") +
+    theme_minimal(base_size = 12) + scale_x_log10(labels = comma)
+  p_qq <- qqcomp(sev_fit$fit, plotstyle = "ggplot",
+                 main = paste("Severity QQ Plot:", dtype),
+                 xlab = "Theoretical Quantiles", ylab = "Sample Quantiles") +
+    theme_minimal(base_size = 12)
+  p_sev_combined <- cowplot::plot_grid(p_density, p_qq, ncol = 2)
+  ggsave(sev_plot_file, p_sev_combined, width = 12, height = 5, dpi = 300)
+  
+  p_agg <- ggplot(data.frame(Loss = sim_losses / 1e6), aes(x = Loss)) +
+    geom_histogram(bins = 60, fill = "steelblue", alpha = 0.8, color = "black") +
+    geom_vline(xintercept = metrics$VaR_95 / 1e6, color = "red", linetype = "dashed", size = 1.2) +
+    labs(title = paste("Aggregate Loss Distribution:", dtype),
+         subtitle = "10,000 Simulations | Reinsurance: $50M xs $100M",
+         x = "Aggregate Loss ($M)", y = "Frequency") +
+    theme_minimal(base_size = 12) + scale_x_continuous(labels = comma)
+  agg_file <- paste0("DFA_Aggregate_", gsub(" \(|\)", "", dtype), ".png")
+  ggsave(agg_file, p_agg, width = 10, height = 6, dpi = 300)
+}
+
+# ------------------------------- 
+# 8. PROFIT-TESTING
+# -------------------------------
+target_roe <- 0.12
+initial_capital <- 5e8
+target_ruin_prob <- 0.005
+
+profit_test_premium <- function(disaster_type, target_roe, capital, n_sim = 10000) {
+  res <- dfa_results[[disaster_type]]
+  losses <- res$simulation
+  
+  profit_for_premium <- function(premium) {
+    profit <- premium - losses
+    final_capital <- capital + profit
+    roe <- profit / capital
+    ruin <- final_capital <= 0
+    roe_score <- mean(roe >= target_roe)
+    list(roe_prob = roe_score, ruin_prob = mean(ruin), profit = profit)
+  }
+  
+  el <- mean(losses)
+  search_grid <- seq(el * 0.8, el * 2.0, length.out = 50)
+  
+  results <- sapply(search_grid, function(p) {
+    out <- profit_for_premium(p)
+    score <- out$roe_prob * 100 - (out$ruin_prob > target_ruin_prob) * 1000
+    c(premium = p, score = score, roe_prob = out$roe_prob, ruin_prob = out$ruin_prob)
+  }) %>% t() %>% as.data.frame()
+  
+  best <- results[which.max(results$score), ]
+  final <- profit_for_premium(best$premium)
+  final$roe <- mean((best$premium - losses) / capital)
+  final$roe_95 <- quantile((best$premium - losses) / capital, 0.95)
+  
+  list(
+    optimal_premium = best$premium,
+    roe_at_target = final$roe,
+    roe_95 = final$roe_95,
+    ruin_probability = final$ruin_prob,
+    expected_profit = mean(best$premium - losses),
+    validation = final$profit
+  )
+}
+
+profit_test_results <- lapply(disaster_types, function(dtype) {
+  if (is.null(dfa_results[[dtype]])) return(NULL)
+  result <- profit_test_premium(dtype, target_roe, initial_capital)
+  as.data.frame(result) %>% mutate(DisasterType = dtype)
+}) %>% bind_rows()
+
+underwriting_results_pt <- profit_test_results %>%
+  dplyr::select(DisasterType, optimal_premium, expected_profit, roe_at_target, ruin_probability) %>%
+  dplyr::rename(
+    Premium = optimal_premium,
+    ExpectedProfit = expected_profit,
+    ROE = roe_at_target,
+    RuinProb = ruin_probability
+  )
+```

@@ -1,0 +1,36 @@
+# History files
+.Rhistory
+.RData
+.Ruserdata
+
+# Example models or data objects
+*.rds
+*.RData
+
+# Documentation and temporary files
+.Rproj.user/
+*.Rapp.history
+
+*.docx
+*.xlsx
+*.pptx
+
+# MS Office temporary files
+~$*.docx
+~$*.xlsx
+
+# Large data files
+*.csv
+*.gz
+Data/
+
+# Project specific results
+results.txt
+*.png
+
+# Archives
+*.zip
+
+# OS generated files
+.DS_Store
+Thumbs.db
